@@ -1,0 +1,832 @@
+import numpy as np
+import matplotlib.pyplot as plt
+
+
+# ==================================================
+# LANCZOS ALGORITHM + CONVERGENCE STUDY
+# ==================================================
+
+# Reproducible random numbers
+rng = np.random.default_rng(42)
+
+
+# ==================================================
+# 1. Generate a random Hermitian matrix A
+# ==================================================
+
+N = 10
+
+B = (
+    rng.normal(size=(N, N))
+    + 1j * rng.normal(size=(N, N))
+)
+
+A = (B + B.conj().T) / 2
+
+if not np.allclose(A, A.conj().T):
+    raise ValueError("A must be Hermitian.")
+
+print("A is Hermitian:", np.allclose(A, A.conj().T))
+
+
+# ==================================================
+# 2. Generate dataset states |psi_i>
+# ==================================================
+
+M = 5
+
+states = np.zeros((M, N), dtype=complex)
+
+for i in range(M):
+
+    psi = (
+        rng.normal(size=N)
+        + 1j * rng.normal(size=N)
+    )
+
+    psi /= np.linalg.norm(psi)
+
+    states[i] = psi
+
+
+# ==================================================
+# 3. Give every state equal weight
+# ==================================================
+
+weights = np.ones(M)
+
+
+# ==================================================
+# 4. Construct weighted initial state |Phi>
+# ==================================================
+
+initial_state = np.sum(
+    weights[:, None] * states,
+    axis=0
+)
+
+initial_norm = np.linalg.norm(initial_state)
+
+if initial_norm < 1e-14:
+    raise ValueError(
+        "Weighted initial state is numerically zero."
+    )
+
+v1 = initial_state / initial_norm
+
+
+print("\nMatrix A shape:", A.shape)
+print("Dataset shape:", states.shape)
+print("Weights:", weights)
+
+
+# ==================================================
+# 5. Lanczos function
+# ==================================================
+
+def lanczos(A, v1, k, tol=1e-12):
+    """
+    Perform Lanczos iteration on Hermitian matrix A.
+
+    Returns
+    -------
+    theta:
+        Ritz eigenvalues.
+
+    U:
+        Ritz eigenvectors.
+
+    residuals:
+        Residual norms ||A u_i - theta_i u_i||.
+
+    V_m:
+        Lanczos basis.
+
+    T:
+        Tridiagonal Lanczos matrix.
+    """
+
+    N = A.shape[0]
+
+    if not 1 <= k <= N:
+        raise ValueError(
+            f"k must satisfy 1 <= k <= {N}"
+        )
+
+    # Normalize starting vector
+    v1 = np.asarray(v1, dtype=complex)
+
+    norm_v1 = np.linalg.norm(v1)
+
+    if norm_v1 < tol:
+        raise ValueError(
+            "Starting vector must be nonzero."
+        )
+
+    v1 = v1 / norm_v1
+
+
+    # --------------------------------------------------
+    # Storage
+    # --------------------------------------------------
+
+    V = np.zeros(
+        (N, k),
+        dtype=complex
+    )
+
+    alphas = np.zeros(
+        k,
+        dtype=float
+    )
+
+    betas = np.zeros(
+        k,
+        dtype=float
+    )
+
+    V[:, 0] = v1
+
+
+    # --------------------------------------------------
+    # Initial Lanczos conditions
+    #
+    # v_0 = 0
+    # beta_1 = 0
+    # --------------------------------------------------
+
+    v_previous = np.zeros(
+        N,
+        dtype=complex
+    )
+
+    v_current = v1
+
+    beta_current = 0.0
+
+    # Actual dimension reached
+    m = k
+
+
+    # ==================================================
+    # Lanczos iteration
+    # ==================================================
+
+    for j in range(k):
+
+        # ----------------------------------------------
+        # Apply A
+        # ----------------------------------------------
+
+        Av = A @ v_current
+
+
+        # ----------------------------------------------
+        # alpha_j = <v_j | A | v_j>
+        # ----------------------------------------------
+
+        alpha = np.vdot(
+            v_current,
+            Av
+        )
+
+        # Hermiticity guarantees real alpha.
+        # Small imaginary parts are floating-point noise.
+        if abs(alpha.imag) > 1e-10:
+
+            raise RuntimeError(
+                "Unexpected imaginary component in alpha."
+            )
+
+        alpha = alpha.real
+
+        alphas[j] = alpha
+
+
+        # ----------------------------------------------
+        # Three-term Lanczos recurrence
+        #
+        # w =
+        # A v_j
+        # - alpha_j v_j
+        # - beta_j v_{j-1}
+        # ----------------------------------------------
+
+        w = (
+            Av
+            - alpha * v_current
+            - beta_current * v_previous
+        )
+
+
+        # ==================================================
+        # FULL REORTHOGONALIZATION
+        # ==================================================
+        #
+        # Floating-point errors cause loss of
+        # orthogonality.
+        #
+        # Two Modified Gram-Schmidt passes are used.
+        # ==================================================
+
+        for _ in range(2):
+
+            for i in range(j + 1):
+
+                projection = np.vdot(
+                    V[:, i],
+                    w
+                )
+
+                w -= (
+                    projection
+                    * V[:, i]
+                )
+
+
+        # ----------------------------------------------
+        # beta_{j+1} = ||w||
+        # ----------------------------------------------
+
+        beta_next = np.linalg.norm(w)
+
+
+        # ----------------------------------------------
+        # Final requested vector reached
+        # ----------------------------------------------
+
+        if j == k - 1:
+            break
+
+
+        # ----------------------------------------------
+        # Numerical breakdown
+        #
+        # No new orthogonal Krylov direction exists.
+        # ----------------------------------------------
+
+        if beta_next < tol:
+
+            m = j + 1
+
+            break
+
+
+        # Store beta
+        betas[j + 1] = beta_next
+
+
+        # ----------------------------------------------
+        # Construct next Lanczos vector
+        # ----------------------------------------------
+
+        v_next = w / beta_next
+
+        V[:, j + 1] = v_next
+
+
+        # ----------------------------------------------
+        # Update recurrence
+        # ----------------------------------------------
+
+        v_previous = v_current
+
+        v_current = v_next
+
+        beta_current = beta_next
+
+
+    # ==================================================
+    # Restrict to actual Krylov dimension
+    # ==================================================
+
+    V_m = V[:, :m]
+
+    alphas_m = alphas[:m]
+
+    betas_m = betas[:m]
+
+
+    # ==================================================
+    # Construct tridiagonal matrix T_m
+    # ==================================================
+
+    T = np.diag(
+        alphas_m
+    )
+
+    if m > 1:
+
+        off_diagonal = betas_m[1:m]
+
+        T += np.diag(
+            off_diagonal,
+            k=1
+        )
+
+        T += np.diag(
+            off_diagonal,
+            k=-1
+        )
+
+
+    # ==================================================
+    # Diagonalize T_m
+    # ==================================================
+
+    theta, Y = np.linalg.eigh(T)
+
+
+    # ==================================================
+    # Construct Ritz vectors
+    #
+    # U = V_m Y
+    # ==================================================
+
+    U = V_m @ Y
+
+
+    # ==================================================
+    # Calculate residuals
+    #
+    # ||A u_i - theta_i u_i||
+    # ==================================================
+
+    residuals = np.zeros(
+        len(theta)
+    )
+
+    for i in range(len(theta)):
+
+        residual_vector = (
+            A @ U[:, i]
+            - theta[i] * U[:, i]
+        )
+
+        residuals[i] = np.linalg.norm(
+            residual_vector
+        )
+
+
+    return (
+        theta,
+        U,
+        residuals,
+        V_m,
+        T
+    )
+
+
+# ==================================================
+# 6. Exact diagonalization for validation
+# ==================================================
+#
+# We do this ONLY because N = 10.
+#
+# For a genuinely large matrix, exact
+# diagonalization is what Lanczos avoids.
+# ==================================================
+
+exact_eigenvalues, exact_eigenvectors = (
+    np.linalg.eigh(A)
+)
+
+print("\nExact eigenvalues:")
+print(exact_eigenvalues)
+
+
+# ==================================================
+# 7. Convergence study
+# ==================================================
+#
+# Track the three lowest eigenpairs.
+# ==================================================
+
+n_track = 3
+
+k_values = np.arange(
+    1,
+    N + 1
+)
+
+
+# --------------------------------------------------
+# Arrays used to store convergence information
+# --------------------------------------------------
+
+ritz_value_history = np.full(
+    (N, n_track),
+    np.nan
+)
+
+eigenvalue_errors = np.full(
+    (N, n_track),
+    np.nan
+)
+
+eigenvector_errors = np.full(
+    (N, n_track),
+    np.nan
+)
+
+residual_history = np.full(
+    (N, n_track),
+    np.nan
+)
+
+
+# ==================================================
+# 8. Run Lanczos for k = 1, 2, ..., N
+# ==================================================
+
+for k_index, k in enumerate(k_values):
+
+    (
+        theta,
+        U,
+        residuals,
+        V_k,
+        T_k
+    ) = lanczos(
+        A,
+        v1,
+        k
+    )
+
+
+    # Number of eigenpairs currently available
+    number_available = min(
+        n_track,
+        len(theta)
+    )
+
+
+    for i in range(number_available):
+
+        # ----------------------------------------------
+        # Store Ritz eigenvalue
+        # ----------------------------------------------
+
+        ritz_value_history[
+            k_index,
+            i
+        ] = theta[i]
+
+
+        # ----------------------------------------------
+        # Eigenvalue error
+        #
+        # |theta_i - lambda_i|
+        # ----------------------------------------------
+
+        eigenvalue_errors[
+            k_index,
+            i
+        ] = abs(
+            theta[i]
+            - exact_eigenvalues[i]
+        )
+
+
+        # ----------------------------------------------
+        # Residual
+        #
+        # ||A u_i - theta_i u_i||
+        # ----------------------------------------------
+
+        residual_history[
+            k_index,
+            i
+        ] = residuals[i]
+
+
+        # ----------------------------------------------
+        # Eigenvector error
+        #
+        # 1 - |<u_exact | u_Ritz>|^2
+        #
+        # = 0 means perfect agreement
+        # = 1 means orthogonal
+        # ----------------------------------------------
+
+        overlap_squared = abs(
+            np.vdot(
+                exact_eigenvectors[:, i],
+                U[:, i]
+            )
+        )**2
+
+        eigenvector_errors[
+            k_index,
+            i
+        ] = max(
+            0.0,
+            1.0 - overlap_squared
+        )
+
+
+# ==================================================
+# 9. Print convergence table
+# ==================================================
+
+print(
+    "\n=========================================================="
+)
+
+print(
+    "CONVERGENCE OF THE LOWEST EIGENVALUE"
+)
+
+print(
+    "=========================================================="
+)
+
+print(
+    f"{'k':>3} "
+    f"{'Ritz value':>16} "
+    f"{'Exact value':>16} "
+    f"{'Error':>14} "
+    f"{'Residual':>14}"
+)
+
+
+for k_index, k in enumerate(k_values):
+
+    if np.isnan(
+        ritz_value_history[k_index, 0]
+    ):
+        continue
+
+    print(
+        f"{k:3d} "
+        f"{ritz_value_history[k_index, 0]:16.10f} "
+        f"{exact_eigenvalues[0]:16.10f} "
+        f"{eigenvalue_errors[k_index, 0]:14.3e} "
+        f"{residual_history[k_index, 0]:14.3e}"
+    )
+
+
+# ==================================================
+# 10. Final k = N result
+# ==================================================
+
+(
+    theta_final,
+    U_final,
+    residuals_final,
+    V_final,
+    T_final
+) = lanczos(
+    A,
+    v1,
+    N
+)
+
+
+print(
+    "\n===================================="
+)
+
+print(
+    "FINAL RESULTS AT k = N"
+)
+
+print(
+    "===================================="
+)
+
+
+print("\nRitz eigenvalues:")
+print(theta_final)
+
+
+print("\nExact eigenvalues:")
+print(exact_eigenvalues)
+
+
+print("\nResidual norms:")
+print(residuals_final)
+
+
+# --------------------------------------------------
+# Check orthogonality
+# --------------------------------------------------
+
+gram_matrix = (
+    V_final.conj().T
+    @ V_final
+)
+
+orthogonality_error = np.linalg.norm(
+    gram_matrix
+    - np.eye(V_final.shape[1])
+)
+
+print(
+    "\nLanczos basis orthogonality error "
+    "||V†V - I||:"
+)
+
+print(
+    orthogonality_error
+)
+
+
+# --------------------------------------------------
+# Check Ritz-vector normalization
+# --------------------------------------------------
+
+ritz_norms = np.linalg.norm(
+    U_final,
+    axis=0
+)
+
+print(
+    "\nRitz vector norms:"
+)
+
+print(
+    ritz_norms
+)
+
+
+# ==================================================
+# 11. CONVERGENCE PLOTS
+#
+# Everything is placed in ONE figure so that
+# environments such as Spyder display everything
+# together.
+# ==================================================
+
+fig, axes = plt.subplots(
+    2,
+    2,
+    figsize=(12, 9)
+)
+
+
+# ==================================================
+# PLOT 1
+# Ritz eigenvalues approaching exact eigenvalues
+# ==================================================
+
+ax = axes[0, 0]
+
+for i in range(n_track):
+
+    ax.plot(
+        k_values,
+        ritz_value_history[:, i],
+        marker="o",
+        label=f"Ritz {i + 1}"
+    )
+
+    ax.axhline(
+        exact_eigenvalues[i],
+        linestyle="--",
+        label=f"Exact {i + 1}"
+    )
+
+ax.set_xlabel(
+    "Krylov dimension k"
+)
+
+ax.set_ylabel(
+    "Eigenvalue"
+)
+
+ax.set_title(
+    "Ritz Value Convergence"
+)
+
+ax.legend()
+
+ax.grid(True)
+
+
+# ==================================================
+# PLOT 2
+# Eigenvalue error
+#
+# |theta_i - lambda_i|
+#
+# Smaller is better.
+# ==================================================
+
+ax = axes[0, 1]
+
+for i in range(n_track):
+
+    ax.semilogy(
+        k_values,
+        eigenvalue_errors[:, i],
+        marker="o",
+        label=f"Eigenvalue {i + 1}"
+    )
+
+ax.set_xlabel(
+    "Krylov dimension k"
+)
+
+ax.set_ylabel(
+    r"$|\theta_i-\lambda_i|$"
+)
+
+ax.set_title(
+    "Eigenvalue Error"
+)
+
+ax.legend()
+
+ax.grid(True)
+
+
+# ==================================================
+# PLOT 3
+# Residual convergence
+#
+# ||A u_i - theta_i u_i||
+#
+# Smaller is better.
+# ==================================================
+
+ax = axes[1, 0]
+
+for i in range(n_track):
+
+    ax.semilogy(
+        k_values,
+        residual_history[:, i],
+        marker="o",
+        label=f"Ritz pair {i + 1}"
+    )
+
+ax.set_xlabel(
+    "Krylov dimension k"
+)
+
+ax.set_ylabel(
+    r"$\|A u_i-\theta_i u_i\|$"
+)
+
+ax.set_title(
+    "Residual Convergence"
+)
+
+ax.legend()
+
+ax.grid(True)
+
+
+# ==================================================
+# PLOT 4
+# Eigenvector convergence
+#
+# 1 - |<u_exact | u_Ritz>|^2
+#
+# Smaller is better.
+# Zero means perfect agreement.
+# ==================================================
+
+ax = axes[1, 1]
+
+for i in range(n_track):
+
+    ax.semilogy(
+        k_values,
+        eigenvector_errors[:, i],
+        marker="o",
+        label=f"Eigenvector {i + 1}"
+    )
+
+ax.set_xlabel(
+    "Krylov dimension k"
+)
+
+ax.set_ylabel(
+    r"$1-|\langle u_i^{exact}|u_i^{Ritz}\rangle|^2$"
+)
+
+ax.set_title(
+    "Eigenvector Error"
+)
+
+ax.legend()
+
+ax.grid(True)
+
+
+# ==================================================
+# 12. Format and display ONE complete figure
+# ==================================================
+
+fig.suptitle(
+    "Lanczos Convergence Study",
+    fontsize=16
+)
+
+plt.tight_layout(
+    rect=[0, 0, 1, 0.96]
+)
+
+plt.show()
